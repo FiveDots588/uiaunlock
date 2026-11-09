@@ -322,6 +322,32 @@ def parse_image_metadata_file(path: str) -> Dict[str, object]:
         accessor.close()
 
 
+def parse_layout_file(path: str) -> Tuple[int, bool, List[Section]]:
+    """只解析 PE 头与节表，返回 ``(machine, is_64, sections)``，不碰导出表。
+
+    用途：需要在某个节的**机器码**里做特征扫描（例如微信 Qt5 的
+    getter/setter 对）时，先拿节表算出 RVA 与文件偏移，再按节读取。
+    这样不必把 200MB 的 DLL 整个读进内存。
+    """
+    accessor = _FileAccessor(path)
+    try:
+        _e, machine, sections, _ts, _export_rva, is_64 = _parse_headers(accessor, False)
+        return machine, is_64, sections
+    finally:
+        accessor.close()
+
+
+def read_section_file(path: str, section: Section) -> bytes:
+    """按节表的 ``PointerToRawData`` 读取磁盘 PE 文件的某个节（原始字节）。
+
+    只读操作，不做任何映射换算；调用方拿到的就是该节在文件里的内容，
+    其第一个字节对应 ``section.virtual_address``。
+    """
+    with open(path, "rb") as f:
+        f.seek(section.raw_offset)
+        return f.read(section.raw_size)
+
+
 def find_matching_exports(table: ExportTable, keywords: List[str]) -> Dict[str, int]:
     """按关键字（不区分大小写）筛选导出名，用于 generic provider 的探查。
 

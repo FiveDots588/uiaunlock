@@ -20,6 +20,7 @@ from .base import KIND_IN_PROCESS, KIND_STARTUP, KIND_UNSUPPORTED, Provider
 from .cef_electron import CefElectronProvider
 from .generic import GenericProvider
 from .qt_startup import QtStartupProvider
+from .weixin_mmui import WeixinMmuiProvider
 from .wxwork_duilib import WxWorkDuiLibProvider
 
 ENTRY_POINT_GROUP = "uiaunlock.providers"
@@ -27,6 +28,7 @@ ENTRY_POINT_GROUP = "uiaunlock.providers"
 # 每次进程启动时重新实例化，provider 实例可以安全地持有缓存（如导出表）
 _BUILTINS: List[Provider] = [
     WxWorkDuiLibProvider(),
+    WeixinMmuiProvider(),
     QtStartupProvider(),
     CefElectronProvider(),
     GenericProvider(),

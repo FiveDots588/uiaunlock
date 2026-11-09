@@ -19,9 +19,10 @@
 
 ---
 
-## 0. 先看两个现成范例
+## 0. 先看三个现成范例
 
-- 进程内（已验证）：[`src/uiaunlock/providers/wxwork_duilib.py`](../src/uiaunlock/providers/wxwork_duilib.py)
+- 进程内（已验证，调用导出）：[`src/uiaunlock/providers/wxwork_duilib.py`](../src/uiaunlock/providers/wxwork_duilib.py)
+- 进程内（已验证，改指令字节）：[`src/uiaunlock/providers/weixin_mmui.py`](../src/uiaunlock/providers/weixin_mmui.py)
 - 启动期（不注入）：[`src/uiaunlock/providers/qt_startup.py`](../src/uiaunlock/providers/qt_startup.py)
 
 ---
@@ -423,6 +424,60 @@ class MyAppStartupProvider(Provider):
 
 ---
 
+## 3.5 没有导出可用时：按结构特征定位并改写指令字节
+
+有些应用（典型是静态链接 Qt 的微信 4.x）把开关做成了内联判断，导出表里
+一个相关符号都没有。这时只能改目标进程里的指令字节，但**绝不能写死 RVA**：
+
+1. **先确定"开关"长什么样**。可靠的最小组合是一个 getter/setter 对：
+   `movzx eax, byte [rip+disp]` + `ret`、`mov byte [rip+disp], cl` + `ret`，
+   两条指令的 RIP 相对目标必须指向**同一个数据字节**（这就是 gate）。
+2. **再找消费这个 gate 的分支**：`cmp byte [rip+disp], 0` + `je rel32`，
+   disp 指向同一字节，且位于 getter 之前、距离在同一函数量级内。
+3. **三条线索交叉校验通过才认**，否则 `allowed=False` 并说明缺哪条；
+   gate 还必须落在数据段（不是 `.text`）。
+
+```python
+import struct
+
+def scan_gate(text: bytes, text_rva: int):
+    """在 .text 里找 getter/setter/cmp+je 的交集；三者指向同一字节才返回。"""
+    getters, setters, tests = {}, {}, []
+    for i in _find_all(text, b"\x0F\xB6\x05"):          # movzx eax, byte [rip+disp]
+        if text[i + 7] == 0xC3:                         # ret
+            disp = struct.unpack_from("<i", text, i + 3)[0]
+            getters[text_rva + i + 7 + disp] = text_rva + i   # RIP 基准 = 下一条指令
+    for i in _find_all(text, b"\x88\x0D"):              # mov byte [rip+disp], cl
+        if text[i + 6] == 0xC3:
+            disp = struct.unpack_from("<i", text, i + 2)[0]
+            setters[text_rva + i + 6 + disp] = text_rva + i
+    for i in _find_all(text, b"\x80\x3D"):              # cmp byte [rip+disp], 0
+        if text[i + 6] == 0x00 and text[i + 7:i + 9] == b"\x0F\x84":
+            disp = struct.unpack_from("<i", text, i + 2)[0]
+            tests.append((text_rva + i, text_rva + i + 7, text_rva + i + 7 + disp))
+    # 交集 + "cmp 在 getter 之前" + 距离上限，缺一不可
+    ...
+```
+
+写内存的四步顺序不能省（完整实现见
+[`weixin_mmui.py`](../src/uiaunlock/providers/weixin_mmui.py)）：
+
+1. **备份**原字节，并确认当前值只有"磁盘原值"或"已打补丁值"两种；
+2. `VirtualQueryEx` 取原页保护 → `VirtualProtectEx(RWX)`；
+3. `WriteProcessMemory` → `FlushInstructionCache` → **恢复原页保护**；
+4. **回读校验**目标字节，再用节点数/探针确认行为变化；`verify()` 必须能写回原值。
+
+硬性拒绝条件（任一命中就 `allowed=False`）：
+
+- 当前字节既不是磁盘原值也不是你的补丁值（可能定位错、或目标已升级）；
+- 模块位数与补丁约定不符；
+- 特征三条线索无法互相印证，或 gate 落在 `.text` 里。
+
+对应测试用**合成机器码**验证定位函数，用 monkeypatch 替换读写 IO 验证拒绝路径，
+不要在单测里碰真实进程内存（参考 `tests/test_weixin.py`）。
+
+---
+
 ## 4. 注册到库
 
 ### 方式 A：内置（改本仓库，需要发版）
@@ -436,6 +491,7 @@ from .myapp_xxx import MyAppXxxProvider
 _BUILTINS: List[Provider] = [
     WxWorkDuiLibProvider(),
     MyAppXxxProvider(),          # 新加的
+    WeixinMmuiProvider(),
     QtStartupProvider(),
     CefElectronProvider(),
     GenericProvider(),

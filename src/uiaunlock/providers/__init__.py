@@ -18,6 +18,7 @@ from .base import (
 from .cef_electron import CefElectronProvider
 from .generic import GenericProvider
 from .qt_startup import QtStartupProvider
+from .weixin_mmui import WeixinMmuiProvider
 from .wxwork_duilib import WxWorkDuiLibProvider
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
     "KIND_UNSUPPORTED",
     "KIND_LABELS",
     "WxWorkDuiLibProvider",
+    "WeixinMmuiProvider",
     "QtStartupProvider",
     "CefElectronProvider",
     "GenericProvider",

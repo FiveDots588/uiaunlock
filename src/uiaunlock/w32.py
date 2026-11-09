@@ -44,6 +44,8 @@ PROCESS_SYNCHRONIZE = 0x00100000
 
 LIST_MODULES_ALL = 0x0003
 
+PAGE_EXECUTE_READWRITE = 0x40
+
 SMTO_BLOCK = 0x0001
 SMTO_ABORTIFHUNG = 0x0002
 
@@ -134,6 +136,25 @@ psapi.GetModuleInformation.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(MODULEINFO), wt.DWORD
 ]
 psapi.GetModuleInformation.restype = wt.BOOL
+
+kernel32.VirtualQueryEx.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+]
+kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+kernel32.VirtualProtectEx.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD,
+    ctypes.POINTER(wt.DWORD),
+]
+kernel32.VirtualProtectEx.restype = wt.BOOL
+kernel32.WriteProcessMemory.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+kernel32.WriteProcessMemory.restype = wt.BOOL
+kernel32.FlushInstructionCache.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+]
+kernel32.FlushInstructionCache.restype = wt.BOOL
 
 user32.EnumWindows.argtypes = [ctypes.c_void_p, wt.LPARAM]
 user32.EnumWindows.restype = wt.BOOL
@@ -681,6 +702,107 @@ def file_version(path: str) -> str:
 
 
 # ---------------------------------------------------------------- 远程内存读
+
+
+class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+    """VirtualQueryEx 的结果。
+
+    必须显式补齐对齐位：64 位下 ``RegionSize`` 是 SIZE_T，需要 8 字节对齐，
+    结构体总大小应为 48 字节；少一个字段就会让后续的 State/Protect 读错。
+    """
+
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", wt.DWORD),
+        ("__alignment1", wt.DWORD),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", wt.DWORD),
+        ("Protect", wt.DWORD),
+        ("Type", wt.DWORD),
+        ("__alignment2", wt.DWORD),
+    ]
+
+
+def virtual_query(handle: int, address: int) -> MEMORY_BASIC_INFORMATION:
+    """查询地址所在内存页的信息（只读，可用于拿到原始页保护）。"""
+    info = MEMORY_BASIC_INFORMATION()
+    ok = kernel32.VirtualQueryEx(
+        ctypes.c_void_p(int(handle)), ctypes.c_void_p(int(address)),
+        ctypes.byref(info), ctypes.sizeof(info),
+    )
+    if not ok:
+        raise W32Error(
+            f"VirtualQueryEx(addr=0x{int(address):X}) 失败", _err(),
+            "地址可能不在目标进程的已提交内存里",
+        )
+    return info
+
+
+def virtual_protect_ex(handle: int, address: int, size: int, protect: int) -> int:
+    """修改目标进程某段内存的页保护，返回**原来的**保护值。
+
+    调用方必须在写完后用返回值再调一次，把保护恢复回去 —— 长期留 RWX
+    是安全软件最敏感的模式之一。
+    """
+    old = wt.DWORD(0)
+    ok = kernel32.VirtualProtectEx(
+        ctypes.c_void_p(int(handle)), ctypes.c_void_p(int(address)),
+        ctypes.c_size_t(int(size)), wt.DWORD(int(protect)), ctypes.byref(old),
+    )
+    if not ok:
+        raise W32Error(
+            f"VirtualProtectEx(addr=0x{int(address):X}, size={size}) 失败", _err(),
+            "权限不足，或地址跨了多个内存区/页",
+        )
+    return int(old.value)
+
+
+def write_process_memory(handle: int, address: int, data: bytes) -> int:
+    """向目标进程写入字节，返回实际写入长度（通常等于 ``len(data)``）。"""
+    buf = ctypes.create_string_buffer(data, len(data))
+    written = ctypes.c_size_t(0)
+    ok = kernel32.WriteProcessMemory(
+        ctypes.c_void_p(int(handle)), ctypes.c_void_p(int(address)),
+        buf, ctypes.c_size_t(len(data)), ctypes.byref(written),
+    )
+    if not ok:
+        raise W32Error(
+            f"WriteProcessMemory(addr=0x{int(address):X}, size={len(data)}) 失败", _err(),
+            "权限不足、页不可写，或目标进程已退出",
+        )
+    return int(written.value)
+
+
+def read_process_memory(handle: int, address: int, size: int) -> bytes:
+    """从已打开的进程句柄读内存（MemoryReader 会自己开句柄，这里复用调用方的）。"""
+    if size <= 0:
+        return b""
+    buf = ctypes.create_string_buffer(size)
+    got = ctypes.c_size_t(0)
+    ok = kernel32.ReadProcessMemory(
+        ctypes.c_void_p(int(handle)), ctypes.c_void_p(int(address)),
+        buf, ctypes.c_size_t(size), ctypes.byref(got),
+    )
+    if not ok:
+        raise W32Error(
+            f"ReadProcessMemory(addr=0x{int(address):X}, size={size}) 失败", _err(),
+            "地址可能无效或进程已退出",
+        )
+    return buf.raw[: got.value]
+
+
+def flush_instruction_cache(handle: int, address: int, size: int) -> None:
+    """写完代码页后刷新指令缓存。
+
+    不刷新的后果：x86/x64 保证"自修改代码"最终可见，但其他核心上可能
+    仍在执行旧的指令字节，表现为"改了但没生效"，非常难排查。
+    """
+    if not kernel32.FlushInstructionCache(
+        ctypes.c_void_p(int(handle)), ctypes.c_void_p(int(address)),
+        ctypes.c_size_t(int(size)),
+    ):
+        raise W32Error("FlushInstructionCache 失败", _err())
 
 
 class MemoryReader:

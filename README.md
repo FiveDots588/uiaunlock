@@ -1,6 +1,6 @@
 # uiaunlock
 
-诊断并解锁 Windows 自绘 UI 框架（DuiLib / Qt / CEF / Electron …）的 **UIA 无障碍树**。
+诊断并解锁 Windows 自绘 UI 框架（DuiLib / Qt / CEF / Electron / 微信 …）的 **UIA 无障碍树**。
 
 适用场景：某个应用用 UIAutomation / `uiautomation` / 影刀等工具只能看到 1~2 个节点（或只有一圈原生边框），
 但它其实是 DuiLib、Qt、Chromium 这类"自绘"界面 —— 控件都在进程内自己画，默认不向无障碍客户端暴露。
@@ -9,11 +9,11 @@
 
 | kind | 含义 | 能否不重启就生效 |
 |---|---|---|
-| `in_process` | 进程内远程调用开关函数 | 可以（企业微信属于这一类） |
+| `in_process` | 进程内远程调用开关函数 / 改写指令字节 | 可以（企业微信、微信属于这一类） |
 | `startup` | 只能启动前设环境变量 / 命令行参数 | 不行，必须重启目标程序 |
 | `unsupported` | 当前目标无解，只给诊断与建议 | —— |
 
-**只读优先**：`scan` / `diagnose` / `doctor` 不会修改目标进程；只有 `unlock` 会执行远程调用，且执行前一定先打印完整计划。
+**只读优先**：`scan` / `diagnose` / `doctor` 不会修改目标进程；只有 `unlock` 会执行远程调用（微信 provider 是改写目标进程内 6 个指令字节），且执行前一定先打印完整计划。
 
 ---
 
@@ -29,7 +29,7 @@ pip install -e .
 pip install -e ".[uia]"
 
 # 从 wheel 安装
-pip install .\dist\uiaunlock-0.1.0-py3-none-any.whl
+pip install .\dist\uiaunlock-0.2.0-py3-none-any.whl
 pip install "uiaunlock[uia]"
 ```
 
@@ -66,11 +66,11 @@ uiaunlock doctor                                # 环境自检
 
 ```text
 == uiaunlock doctor ==
-版本：uiaunlock 0.1.0   Python 3.14.0  (64 位)
+版本：uiaunlock 0.2.0   Python 3.14.0  (64 位)
 管理员：否（普通用户通常够用；目标以管理员运行时需要提权）
 uiautomation：已安装（节点计数用 UIA 后端）
 SPI_GETSCREENREADER：True（TRUE 时 Qt/Chromium 可能默认已开无障碍，做 A/B 前要记录）
-provider：内置 + entry points 共 4 个
+provider：内置 + entry points 共 5 个
 企业微信安装路径：
   <WXWORK_EXE>  v5.0.13.6005
 企业微信进程：5 个 -> [95344, 88184, 52892, 112408, 116964]
@@ -84,11 +84,12 @@ provider：内置 + entry points 共 4 个
 ### 3.2 `uiaunlock list`
 
 ```text
-uiaunlock 0.1.0  共 4 个 provider（含第三方 entry points）
+uiaunlock 0.2.0  共 5 个 provider（含第三方 entry points）
 
 ID                  KIND                      PRIORITY  名称
 ------------------------------------------------------------------------------------------------
 wxwork_duilib       进程内可热开                  90        企业微信 DuiLib 无障碍开关（进程内）
+weixin_mmui         进程内可热开                  85        微信 4.x（Qt5 / mmui）无障碍树开关（进程内）
 cef_electron        仅启动期开关（需重启）            75        Chromium / CEF / Electron 启动期无障碍
 qt_startup          仅启动期开关（需重启）            70        Qt 5/6 启动期无障碍（QT_ACCESSIBILITY=1）
 generic             暂不支持 / 仅建议              10        通用只读探查（不执行任何操作）
@@ -372,6 +373,10 @@ for p in providers.get_providers():
 
 - `unlock` 会在目标进程里创建远程线程执行代码。**地址算错 = 目标崩溃**。
   所以本库每次都重新解析导出表，并在执行前打印模块/导出名/RVA/绝对地址/参数。
+- 微信 provider 不创建远程线程：它只把目标进程内 6 个指令字节（一条 `je`）改成 NOP，
+  改的是写时复制页，不写磁盘、不改注册表，重启微信即恢复。写前会回读校验当前字节，
+  写完恢复原页保护；当前字节既不是磁盘原值也不是 6×90 时一律拒绝执行。
+  细节与实测数据见 [docs/CASE_WEIXIN.md](docs/CASE_WEIXIN.md)。
 - 库不修改影刀目录、不写注册表、不改系统全局配置。
   唯一的全局性建议（`setx QT_ACCESSIBILITY 1`）只出现在 `startup` 计划的文字里，需要用户自己执行。
 - 被调试/被保护的目标（反作弊、部分安全软件）请不要使用。
@@ -390,6 +395,7 @@ uiaunlock/
 │  ├─ VERIFICATION_PROTOCOL.md   # 新应用怎么验证解锁方法（可执行清单）
 │  ├─ ADD_PROVIDER.md            # 验证成功后怎么加进库（可复制模板）
 │  ├─ CASE_WXWORK.md             # 企业微信案例的记录
+│  ├─ CASE_WEIXIN.md             # 微信 4.x（Qt5 / mmui）案例：6 字节 je->NOP
 │  └─ sample_report.json         # diagnose 产出的真实报告样例（关态）
 ├─ src/uiaunlock/
 │  ├─ __init__.py      # 公共 API：scan / diagnose / unlock / verify / providers / UnlockResult
@@ -405,6 +411,7 @@ uiaunlock/
 │     ├─ base.py       # Provider 协议、Plan / UnlockResult / VerifyResult
 │     ├─ registry.py   # 内置 + entry_points 自动发现
 │     ├─ wxwork_duilib.py   # 已验证：企业微信 DuiLib 进程内解锁
+│     ├─ weixin_mmui.py     # 已验证：微信 4.x Qt5，je->6×NOP（结构特征定位）
 │     ├─ qt_startup.py      # Qt 5/6：只给启动期建议
 │     ├─ cef_electron.py    # Chromium/CEF/Electron：只给启动期建议
 │     └─ generic.py         # 兜底只读探查
@@ -415,6 +422,7 @@ uiaunlock/
 
 - 新应用怎么验证 → [docs/VERIFICATION_PROTOCOL.md](docs/VERIFICATION_PROTOCOL.md)
 - 验证成功后怎么加 provider → [docs/ADD_PROVIDER.md](docs/ADD_PROVIDER.md)
+- 微信 4.x 的完整案例（含 RVA、3→63、双向回归）→ [docs/CASE_WEIXIN.md](docs/CASE_WEIXIN.md)
 
 ---
 
