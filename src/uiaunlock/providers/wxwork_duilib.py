@@ -14,8 +14,9 @@
 
 效果等价于影刀"元素捕获"做的那一步，但不需要注入 DLL、不依赖影刀。
 
-已验证事实（2026-11，WXWork 5.0.13.6005，32 位，Windows 11）：
-- 解锁前节点数 1~2（只有根节点），解锁后 43~44；
+已验证事实（2026-11，WXWork 5.0.13.6005，32 位，Windows 11，backend=uia）：
+- 节点数口径：关态 2~3（最小化/隐藏时为 1），开态 20~44（随窗口状态、左侧
+  会话面板是否展开而变；docs/CASE_WXWORK.md 记录的那次 A/B 是 2 -> 20）；
 - 关→开→关可逆，节点数同步跳变；
 - 解锁后可在搜索框输入文本并读回（真实 UI 操作验证通过）。
 
@@ -24,7 +25,8 @@
 - **权限**：必须与目标同权限；企业微信以管理员运行时本库也要管理员；
 - **安全软件**：CreateRemoteThread 可能被拦截（报 OpenProcess/CreateRemoteThread 失败）；
 - **生命周期**：开关只对当前进程有效，企业微信重启后失效，需要重新 unlock；
-- 若窗口最小化/隐藏，节点数会一直是 1，容易被误判为"没生效"（本 provider 会先还原窗口）。
+- 若窗口最小化/隐藏，节点数会一直是 1，容易被误判为"没生效"
+  （本 provider 的 ``unlock`` / ``verify`` 会先还原窗口）。
 """
 from __future__ import annotations
 
@@ -61,7 +63,8 @@ REQUIRED_EXPORTS = (EXPORT_SET_ENABLED, EXPORT_TRIGGER)
 UNLOCK_TIMEOUT_S = 6.0
 TOGGLE_SETTLE_S = 0.4
 
-# 节点数判据（本机实测：关门时 3 个节点，开门后 21~44 个）。
+# 节点数判据。实测口径（backend=uia）：关态 2~3（最小化时为 1），开态 20~44；
+# 两个阈值取在中间留余量，覆盖上面的波动。
 # 不用 IsEnabled 导出做判据——它在本机恒为 True，不可靠。
 ON_NODE_THRESHOLD = 10
 OFF_NODE_THRESHOLD = 6
@@ -299,6 +302,9 @@ class WxWorkDuiLibProvider(Provider):
         mod = ctx.module(DUILIB_MODULE)
         assert mod is not None
 
+        # 计划第 1 步：最小化/隐藏的窗口只暴露 1 个节点，不先还原会把"窗口没显示"
+        # 当成"开关没生效"，这是本方案最常见的假失败。
+        window = w32.ensure_window_visible(ctx.hwnd)
         before = probe.count_nodes(ctx.hwnd, max_depth=ctx.depth)
         is_on_before = self._is_enabled(ctx, table)
         actions = self._apply(ctx, table, enabled=True)
@@ -345,6 +351,7 @@ class WxWorkDuiLibProvider(Provider):
             evidence={
                 "export_source": source,
                 "duilib_base": f"0x{mod.base:X}",
+                "window_state": window,
                 # IsEnabled 导出只作参考：本机实测它不会随 SetEnabled(false) 变化
                 "is_enabled_export_before": is_on_before,
                 "is_enabled_export_after": is_on_after,
@@ -377,6 +384,8 @@ class WxWorkDuiLibProvider(Provider):
                 provider_id=self.id, ok=False, pid=ctx.pid, message=source
             )
 
+        # 与 unlock 一致：先确保窗口可测，否则"关态"判据会被最小化状态污染
+        window = w32.ensure_window_visible(ctx.hwnd)
         n_base = probe.count_nodes(ctx.hwnd, max_depth=ctx.depth)
         # 以节点数作为唯一判据：IsEnabled 导出在本机实测恒为 True，不能用来判断开关状态
         original_on = n_base.count >= ON_NODE_THRESHOLD
@@ -437,6 +446,7 @@ class WxWorkDuiLibProvider(Provider):
             reversible=reversible,
             evidence={
                 "export_source": source,
+                "window_state": window,
                 "original_state": "on" if original_on else "off",
                 "restored_to": restored_to,
                 "stages": stages,
