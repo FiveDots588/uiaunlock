@@ -10,6 +10,7 @@ import struct
 
 import pytest
 
+from uiaunlock.probe import NodeCount
 from uiaunlock.providers import registry
 from uiaunlock.providers.base import KIND_IN_PROCESS, ProviderError
 from uiaunlock.providers.weixin_mmui import (
@@ -245,6 +246,83 @@ def test_unlock_refuses_without_touching_memory(monkeypatch):
     result = provider.unlock(_weixin_ctx())
     assert not result.ok
     assert "拒绝执行" in result.message
+
+
+# ---------------------------------------------------------------- 可逆验证
+
+
+def _stub_probe(monkeypatch, count: int) -> None:
+    """把节点统计替换成固定值，避免 verify 真的去遍历窗口（hwnd=0）。"""
+    from uiaunlock import probe as probe_mod
+
+    monkeypatch.setattr(
+        probe_mod, "count_nodes",
+        lambda hwnd, **kwargs: NodeCount(count=count, backend="uia"),
+    )
+    monkeypatch.setattr(
+        probe_mod, "wait_node_count",
+        lambda hwnd, predicate, **kwargs: NodeCount(count=count, backend="uia"),
+    )
+
+
+def test_verify_returns_result_when_write_raises(monkeypatch):
+    # 写失败必须和 unlock/restore 一样返回 ok=False 的结果对象，而不是抛 traceback
+    provider = WeixinMmuiProvider()
+    _stub_locate(monkeypatch, provider)
+    monkeypatch.setattr(provider, "_read_patch", lambda ctx, site: DISK_BYTES)
+    _stub_probe(monkeypatch, count=3)
+
+    def refuse(*args, **kwargs):
+        raise ProviderError("拒绝写入：补丁点当前 6 字节 = CC CC CC CC CC CC")
+
+    monkeypatch.setattr(provider, "_write_patch", refuse)
+
+    result = provider.verify(_weixin_ctx())
+    assert not result.ok
+    assert result.reversible is False
+    assert "验证中断" in result.message
+    assert "拒绝写入" in result.message
+    assert result.evidence["original_state"] == "off"
+    assert result.evidence["stages"] == []
+    assert result.as_dict()["ok"] is False
+
+
+def test_verify_keeps_finished_stages_when_later_stage_fails(monkeypatch):
+    # 第二步写失败时，第一步已完成的结果要保留在 evidence 里，便于定位卡在哪一阶段
+    provider = WeixinMmuiProvider()
+    _stub_locate(monkeypatch, provider)
+    monkeypatch.setattr(provider, "_read_patch", lambda ctx, site: DISK_BYTES)
+    _stub_probe(monkeypatch, count=3)
+
+    calls = {"n": 0}
+
+    def flaky(ctx, site, payload, label):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise ProviderError("写入补丁点失败：WriteProcessMemory err=5")
+        return {"label": label, "written": True}
+
+    monkeypatch.setattr(provider, "_write_patch", flaky)
+
+    result = provider.verify(_weixin_ctx())
+    assert not result.ok
+    assert "写入补丁点失败" in result.message
+    assert [s["stage"] for s in result.evidence["stages"]] == ["强制关闭"]
+    assert result.evidence["stages"][0]["enabled"] is False
+
+
+def test_plan_warns_about_other_patching_tools(monkeypatch):
+    # 机器上另有会自己打补丁的 RPA 工具时，plan 必须提前说明幂等与误伤风险
+    provider = WeixinMmuiProvider()
+    _stub_locate(monkeypatch, provider)
+    monkeypatch.setattr(provider, "_read_patch", lambda ctx, site: PATCH_NOP)
+
+    plan = provider.plan(_weixin_ctx(nodes=63))
+    hints = [w for w in plan.warnings if "RPA" in w]
+    assert hints, plan.warnings
+    hint = hints[0]
+    assert "幂等" in hint
+    assert "restore" in hint and "verify" in hint
 
 
 def test_registry_registers_weixin():

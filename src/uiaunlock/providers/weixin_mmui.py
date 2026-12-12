@@ -471,6 +471,9 @@ class WeixinMmuiProvider(Provider):
             "写前会回读校验；当前内容既不是磁盘原值也不是 6×90 时一律拒绝执行",
             "需要与微信相同的权限（微信以管理员运行时，本命令也要管理员）",
             "开关只在本次进程生命周期内有效，微信重启后需重新 unlock",
+            "若机器上同时装有会自行给微信打补丁的 RPA/自动化工具：plan/--dry-run 显示"
+            "「已解锁」属正常（unlock 会幂等跳过写入）；但 restore 与 verify 的强制关闭"
+            "会临时或永久关掉这棵树，可能打断对方正在抓取元素的操作",
             "微信升级后特征可能变化，本库每次运行都重新定位；定位失败会拒绝执行",
         ]
 
@@ -709,13 +712,25 @@ class WeixinMmuiProvider(Provider):
             return nodes.count
 
         n_base = self._count(ctx)
-        n_off = measure("强制关闭", False)
-        n_on = measure("强制打开", True)
-        if original_on:
-            n_restored, restored_to = n_on, "on(already)"
-        else:
-            n_restored = measure("恢复为关闭", False)
-            restored_to = "off"
+        try:
+            n_off = measure("强制关闭", False)
+            n_on = measure("强制打开", True)
+            if original_on:
+                n_restored, restored_to = n_on, "on(already)"
+            else:
+                n_restored = measure("恢复为关闭", False)
+                restored_to = "off"
+        except ProviderError as exc:
+            # 与 unlock/restore 保持一致：写失败返回结果对象，不向上抛 traceback
+            return VerifyResult(
+                provider_id=self.id, ok=False, pid=ctx.pid,
+                message=f"验证中断：{exc}",
+                evidence={
+                    "export_source": source,
+                    "original_state": "on" if original_on else "off",
+                    "stages": stages,
+                },
+            )
         stages.insert(0, {
             "stage": "初始状态", "enabled": original_on,
             "nodes": n_base.count, "backend": n_base.backend, "calls": [],
